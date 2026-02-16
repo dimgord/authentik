@@ -1,8 +1,7 @@
 """authentik policy engine"""
 
 from collections.abc import Iterable
-from multiprocessing import Pipe, current_process
-from multiprocessing.connection import Connection
+from concurrent.futures import Future, ThreadPoolExecutor
 
 from django.core.cache import cache
 from django.db.models import Count, Q, QuerySet
@@ -19,22 +18,21 @@ from authentik.policies.models import Policy, PolicyBinding, PolicyBindingModel,
 from authentik.policies.process import PolicyProcess, cache_key
 from authentik.policies.types import PolicyRequest, PolicyResult
 
-CURRENT_PROCESS = current_process()
+# Shared thread pool for policy evaluation. Threads are much cheaper than
+# processes (~50us vs ~100ms to create) and share the Django DB connection pool.
+# max_workers=None lets Python pick based on CPU count (typically 4*ncpu).
+_POLICY_EXECUTOR = ThreadPoolExecutor(thread_name_prefix="authentik-policy")
 
 
-class PolicyProcessInfo:
-    """Dataclass to hold all information and communication channels to a process"""
+class PolicyFutureInfo:
+    """Holds a Future and its associated binding for result collection."""
 
-    process: PolicyProcess
-    connection: Connection
-    result: PolicyResult | None
+    future: Future[PolicyResult]
     binding: PolicyBinding
 
-    def __init__(self, process: PolicyProcess, connection: Connection, binding: PolicyBinding):
-        self.process = process
-        self.connection = connection
+    def __init__(self, future: Future[PolicyResult], binding: PolicyBinding):
+        self.future = future
         self.binding = binding
-        self.result = None
 
 
 class PolicyEngine:
@@ -64,14 +62,29 @@ class PolicyEngine:
         if request:
             self.request.set_http_request(request)
         self.__cached_policies: list[PolicyResult] = []
-        self.__processes: list[PolicyProcessInfo] = []
+        self.__futures: list[PolicyFutureInfo] = []
         self.use_cache = True
         self.__expected_result_count = 0
         self.__static_result: PolicyResult | None = None
 
     def bindings(self) -> QuerySet[PolicyBinding] | Iterable[PolicyBinding]:
-        """Make sure all Policies are their respective classes"""
-        return PolicyBinding.objects.filter(target=self.__pbm, enabled=True).order_by("order")
+        """Make sure all Policies are their respective classes.
+
+        Note: we use select_related for group, user, and target (simple FKs)
+        but NOT for policy, because Policy uses InheritanceManager and
+        select_related would fetch the base Policy class instead of the actual
+        subclass (DummyPolicy, ExpressionPolicy, etc.), breaking
+        _check_policy_type.
+
+        We DO include target here because threads in the policy executor may
+        need it (e.g. for event creation / __str__) and lazy FK loading would
+        fail when the thread has a separate DB connection that cannot see the
+        test transaction."""
+        return (
+            PolicyBinding.objects.filter(target=self.__pbm, enabled=True)
+            .select_related("group", "user", "target")
+            .order_by("order")
+        )
 
     def _check_policy_type(self, binding: PolicyBinding):
         """Check policy type, make sure it's not the root class as that has no logic implemented"""
@@ -140,6 +153,13 @@ class PolicyEngine:
             passing = False
         self.__static_result = PolicyResult(passing)
 
+    @staticmethod
+    def _eval_policy(binding: PolicyBinding, request: PolicyRequest) -> PolicyResult:
+        """Evaluate a single policy in a thread. This is the callable submitted
+        to the thread pool, replacing the old per-process fork."""
+        proc = PolicyProcess(binding, request, connection=None)
+        return proc.profiling_wrapper()
+
     def build(self) -> PolicyEngine:
         """Build wrapper which monitors performance"""
         with (
@@ -167,31 +187,37 @@ class PolicyEngine:
                 if self._check_cache(binding):
                     continue
                 self.logger.debug("P_ENG: Evaluating policy", binding=binding, request=self.request)
-                our_end, task_end = Pipe(False)
-                task = PolicyProcess(binding, self.request, task_end)
-                task.daemon = False
-                self.logger.debug("P_ENG: Starting Process", binding=binding, request=self.request)
-                if not CURRENT_PROCESS._config.get("daemon"):
-                    task.run()
-                else:
-                    task.start()
-                self.__processes.append(
-                    PolicyProcessInfo(process=task, connection=our_end, binding=binding)
-                )
-            # If all policies are cached, we have an empty list here.
-            for proc_info in self.__processes:
-                if proc_info.process.is_alive():
-                    proc_info.process.join(proc_info.binding.timeout)
-                # Only call .recv() if no result is saved, otherwise we just deadlock here
-                if not proc_info.result:
-                    proc_info.result = proc_info.connection.recv()
+                # Submit policy evaluation to the shared thread pool
+                future = _POLICY_EXECUTOR.submit(self._eval_policy, binding, self.request)
+                self.__futures.append(PolicyFutureInfo(future=future, binding=binding))
+            # Collect results from all futures, respecting per-binding timeouts
+            for future_info in self.__futures:
+                try:
+                    result = future_info.future.result(timeout=future_info.binding.timeout)
+                except TimeoutError:
+                    self.logger.warning(
+                        "P_ENG: Policy timed out",
+                        binding=future_info.binding,
+                        timeout=future_info.binding.timeout,
+                    )
+                    result = PolicyResult(future_info.binding.failure_result, "Policy timed out")
+                    result.source_binding = future_info.binding
+                except Exception as exc:
+                    self.logger.warning(
+                        "P_ENG: Policy raised exception",
+                        binding=future_info.binding,
+                        exc=exc,
+                    )
+                    result = PolicyResult(future_info.binding.failure_result, str(exc))
+                    result.source_binding = future_info.binding
+                future_info.result = result
             return self
 
     @property
     def result(self) -> PolicyResult:
         """Get policy-checking result"""
-        self.__processes.sort(key=lambda x: x.binding.order)
-        process_results: list[PolicyResult] = [x.result for x in self.__processes if x.result]
+        self.__futures.sort(key=lambda x: x.binding.order)
+        process_results: list[PolicyResult] = [x.result for x in self.__futures if x.result]
         all_results = list(process_results + self.__cached_policies)
         if len(all_results) < self.__expected_result_count:  # pragma: no cover
             raise AssertionError("Got less results than polices")

@@ -169,6 +169,24 @@ class ScopeMapping(PropertyMapping):
 
         return ScopeMappingSerializer
 
+    @staticmethod
+    def get_scope_names_cached(provider_pk) -> set[str]:
+        """Get scope names for a provider with short-lived cache.
+        Avoids hitting the DB on every token/authorize request for the same provider."""
+        from django.core.cache import cache
+
+        cache_key = f"goauthentik.io/oauth2/scope-names/{provider_pk}"
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return set(cached)
+        names = list(
+            ScopeMapping.objects.filter(provider__pk=provider_pk).values_list(
+                "scope_name", flat=True
+            )
+        )
+        cache.set(cache_key, names, 60)
+        return set(names)
+
     def __str__(self):
         return f"Scope Mapping {self.name} ({self.scope_name})"
 

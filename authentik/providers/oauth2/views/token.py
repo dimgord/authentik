@@ -126,11 +126,7 @@ class TokenParams:
         )
 
     def __check_scopes(self):
-        allowed_scope_names = set(
-            ScopeMapping.objects.filter(provider__in=[self.provider]).values_list(
-                "scope_name", flat=True
-            )
-        )
+        allowed_scope_names = ScopeMapping.get_scope_names_cached(self.provider.pk)
         scopes_to_check = self.scope
         if not scopes_to_check.issubset(allowed_scope_names):
             LOGGER.info(
@@ -347,7 +343,7 @@ class TokenParams:
             raise TokenError("invalid_grant")
         self.user = user
         # Authorize user access
-        app = Application.objects.filter(provider=self.provider).first()
+        app = Application.objects.filter(provider=self.provider).select_related("provider").first()
         if not app or not app.provider:
             raise TokenError("invalid_grant")
         self.__check_policy_access(app, request)
@@ -469,7 +465,7 @@ class TokenParams:
                 LOGGER.info("JWT token expired")
                 raise TokenError("invalid_grant")
 
-        app = Application.objects.filter(provider=self.provider).first()
+        app = Application.objects.filter(provider=self.provider).select_related("provider").first()
         if not app or not app.provider:
             LOGGER.info("client_credentials grant for provider without application")
             raise TokenError("invalid_grant")
@@ -496,7 +492,7 @@ class TokenParams:
 
     def __post_init_client_credentials_generated(self, request: HttpRequest):
         # Authorize user access
-        app = Application.objects.filter(provider=self.provider).first()
+        app = Application.objects.filter(provider=self.provider).select_related("provider").first()
         if not app or not app.provider:
             raise TokenError("invalid_grant")
         with audit_ignore():

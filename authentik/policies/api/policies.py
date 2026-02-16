@@ -1,6 +1,7 @@
 """policy API Views"""
 
 from django.core.cache import cache
+from django.db.models import Count
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiResponse, extend_schema
 from guardian.shortcuts import get_objects_for_user
@@ -50,7 +51,16 @@ class PolicySerializer(ModelSerializer, MetaNameSerializer):
         return obj.component
 
     def get_bound_to(self, obj: Policy) -> int:
-        """Return objects policy is bound to"""
+        """Return objects policy is bound to.
+
+        Uses annotated counts from the queryset when available (set by
+        PolicyViewSet.get_queryset) to avoid 2 COUNT queries per policy.
+        Falls back to direct count for non-annotated querysets (e.g. detail views).
+        """
+        bindings_count = getattr(obj, "_bindings_count", None)
+        prompt_count = getattr(obj, "_promptstage_count", None)
+        if bindings_count is not None and prompt_count is not None:
+            return bindings_count + prompt_count
         return obj.bindings.count() + obj.promptstage_set.count()
 
     def to_representation(self, instance: Policy):
@@ -93,7 +103,14 @@ class PolicyViewSet(
     ordering = ["name"]
 
     def get_queryset(self):  # pragma: no cover
-        return Policy.objects.select_subclasses().prefetch_related("bindings", "promptstage_set")
+        return (
+            Policy.objects.select_subclasses()
+            .prefetch_related("bindings", "promptstage_set")
+            .annotate(
+                _bindings_count=Count("bindings", distinct=True),
+                _promptstage_count=Count("promptstage_set", distinct=True),
+            )
+        )
 
     @permission_required(None, ["authentik_policies.view_policy_cache"])
     @extend_schema(responses={200: CacheSerializer(many=False)})

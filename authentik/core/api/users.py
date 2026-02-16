@@ -541,11 +541,15 @@ class UserViewSet(
             JSONSearchField(User, "attributes"),
         ]
 
+    def _should_include(self, param: str, default: str = "true") -> bool:
+        """Check a query parameter without instantiating a serializer."""
+        return str(self.request.query_params.get(param, default)).lower() == "true"
+
     def get_queryset(self):
         base_qs = User.objects.all().exclude_anonymous()
-        if self.serializer_class(context={"request": self.request})._should_include_groups:
+        if self._should_include("include_groups"):
             base_qs = base_qs.prefetch_related("groups")
-        if self.serializer_class(context={"request": self.request})._should_include_roles:
+        if self._should_include("include_roles"):
             base_qs = base_qs.prefetch_related("roles")
         return base_qs
 

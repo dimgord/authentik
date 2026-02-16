@@ -1,5 +1,6 @@
 """authentik core models"""
 
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from enum import StrEnum
 from hashlib import sha256
@@ -50,6 +51,28 @@ from authentik.tenants.models import DEFAULT_TOKEN_DURATION, DEFAULT_TOKEN_LENGT
 from authentik.tenants.utils import get_current_tenant, get_unique_identifier
 
 LOGGER = get_logger()
+
+# Per-request cache for User.all_groups() results.
+# Maps user PK -> evaluated list of group PKs, scoped to the current request
+# via ContextVar (automatically isolated per thread/async task).
+# Cleared by UserGroupCacheMiddleware at the end of each request.
+_user_groups_cache: ContextVar[dict] = ContextVar("_user_groups_cache", default=None)
+
+
+def _get_groups_cache() -> dict:
+    """Get the current request's group cache, creating it if needed."""
+    cache = _user_groups_cache.get(None)
+    if cache is None:
+        cache = {}
+        _user_groups_cache.set(cache)
+    return cache
+
+
+def clear_user_groups_cache():
+    """Clear the per-request group cache. Called by middleware after each request."""
+    _user_groups_cache.set(None)
+
+
 USERNAME_MAX_LENGTH = 150
 USER_PATH_SYSTEM_PREFIX = "goauthentik.io"
 _USER_ATTR_PREFIX = f"{USER_PATH_SYSTEM_PREFIX}/user"
@@ -402,8 +425,26 @@ class User(SerializerModel, AttributesMixin, AbstractUser):
         return User._meta.get_field("path").default
 
     def all_groups(self) -> QuerySet[Group]:
-        """Recursively get all groups this user is a member of."""
-        return self.groups.all().with_ancestors()
+        """Recursively get all groups this user is a member of.
+
+        Results are cached per-request via ContextVar to avoid repeating
+        the expensive recursive ancestor query multiple times in a single
+        request (policy engine, serializers, expression evaluator, etc.).
+
+        On first call: runs the full recursive with_ancestors() query,
+        caches the resulting group PKs.
+        On subsequent calls: returns a simple pk__in queryset (no CTE).
+        """
+        if not self.pk:
+            return self.groups.none().with_ancestors()
+        cache = _get_groups_cache()
+        cache_key = str(self.pk)
+        if cache_key not in cache:
+            # First call: evaluate the expensive recursive query and cache PKs
+            cache[cache_key] = list(
+                self.groups.all().with_ancestors().values_list("pk", flat=True)
+            )
+        return Group.objects.filter(pk__in=cache[cache_key])
 
     def all_roles(self) -> QuerySet[Role]:
         """Get all roles of this user and all of its groups (recursively)."""

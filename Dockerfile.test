@@ -1,0 +1,24 @@
+FROM python:3.14-slim-trixie
+
+# Install system dependencies (matching upstream Dockerfile)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential pkg-config libffi-dev git \
+    curl \
+    libxslt-dev zlib1g-dev \
+    libpq-dev \
+    krb5-multidev libkrb5-dev heimdal-multidev libclang-dev \
+    libxmlsec1-dev libxmlsec1-openssl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install uv
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+WORKDIR /app
+
+# Copy everything (including workspace packages)
+COPY . .
+
+# Install all dependencies
+RUN uv sync --frozen
+
+ENV AUTHENTIK_SECRET_KEY=test-secret-key-for-testing-only

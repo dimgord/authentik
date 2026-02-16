@@ -1,0 +1,51 @@
+services:
+  postgresql:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: authentik
+      POSTGRES_USER: authentik
+      POSTGRES_PASSWORD: testpass
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d authentik -U authentik"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  test-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+    depends_on:
+      postgresql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      AUTHENTIK_POSTGRESQL__HOST: postgresql
+      AUTHENTIK_POSTGRESQL__NAME: authentik
+      AUTHENTIK_POSTGRESQL__USER: authentik
+      AUTHENTIK_POSTGRESQL__PASSWORD: testpass
+      AUTHENTIK_SECRET_KEY: test-secret-key-for-testing-only
+      AUTHENTIK_REDIS__HOST: redis
+    command: >
+      uv run python -m manage test
+        authentik/policies/tests/test_engine.py
+        authentik/policies/tests/test_process.py
+        authentik/policies/tests/test_engine_threading.py
+        authentik/core/tests/test_groups_cache.py
+        authentik/api/tests/test_token_cache.py
+        authentik/events/tests/test_event_batching.py
+        authentik/flows/tests/test_planner_optimization.py
+        authentik/providers/oauth2/tests/test_scope_cache.py
+        authentik/root/tests/test_outpost_token_cache.py
+        -v2 --keepdb

@@ -130,12 +130,14 @@ class AuthenticatorSMSStage(ConfigurableStage, FriendlyNamedStage, Stage):
                 self.account_sid,
                 json=payload,
                 headers={"Authorization": f"Bearer {self.auth}"},
+                timeout=10,
             )
         elif self.auth_type == SMSAuthTypes.BASIC:
             response = get_http_session().post(
                 self.account_sid,
                 json=payload,
                 auth=(self.auth, self.auth_password),
+                timeout=10,
             )
         else:
             raise ValueError(f"Invalid Auth type '{self.auth_type}'")

@@ -167,6 +167,7 @@ class PolicyBinding(SerializerModel):
             models.Index(fields=["group"]),
             models.Index(fields=["user"]),
             models.Index(fields=["target"]),
+            models.Index(fields=["target", "enabled", "order"]),
         ]
 
 

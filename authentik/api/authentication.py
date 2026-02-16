@@ -7,6 +7,7 @@ from typing import Any
 
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
+from django.core.cache import cache
 from drf_spectacular.extensions import OpenApiAuthenticationExtension
 from rest_framework.authentication import BaseAuthentication, get_authorization_header
 from rest_framework.exceptions import AuthenticationFailed
@@ -25,6 +26,12 @@ try:
         ipc_key = _f.read()
 except OSError:
     ipc_key = None
+
+# Short-lived cache for token -> (user_pk, token_pk, auth_via) to avoid
+# hitting the DB on every API request. Tokens that are found are cached
+# for 30 seconds; cache is invalidated naturally by TTL.
+_TOKEN_CACHE_PREFIX = "goauthentik.io/api/token-auth/"
+_TOKEN_CACHE_TTL = 30  # seconds
 
 
 def validate_auth(header: bytes, format="bearer") -> str | None:
@@ -99,18 +106,37 @@ class TokenAuthentication(BaseAuthentication):
         return user, ctx
 
     def auth_user_lookup(self, raw_header: bytes) -> tuple[User, Any] | None:
-        """raw_header in the Format of `Bearer ....`"""
+        """raw_header in the Format of `Bearer ....`
+
+        Uses a short-lived cache (30s TTL) to avoid 1-3 DB queries on every
+        API request for the same token. Cache stores (user_pk, auth_via) and
+        re-fetches the lightweight User object on cache hit.
+        """
         from authentik.providers.oauth2.models import AccessToken
 
         auth_credentials = validate_auth(raw_header)
         if not auth_credentials:
             return None
+
+        # Check short-lived token cache first
+        cache_key = f"{_TOKEN_CACHE_PREFIX}{auth_credentials[:16]}"
+        cached = cache.get(cache_key)
+        if cached is not None:
+            user_pk, auth_via = cached
+            user = User.objects.filter(pk=user_pk, is_active=True).first()
+            if user:
+                CTX_AUTH_VIA.set(auth_via)
+                return user, None
+            # User deleted/deactivated since cache, fall through to full lookup
+            cache.delete(cache_key)
+
         # first, check traditional tokens
         key_token = Token.filter_not_expired(
             key=auth_credentials, intent=TokenIntents.INTENT_API
         ).first()
         if key_token:
             CTX_AUTH_VIA.set("api_token")
+            cache.set(cache_key, (key_token.user_id, "api_token"), _TOKEN_CACHE_TTL)
             return key_token.user, key_token
         # then try to auth via JWT
         jwt_token = AccessToken.filter_not_expired(
@@ -122,6 +148,7 @@ class TokenAuthentication(BaseAuthentication):
             if SCOPE_AUTHENTIK_API not in jwt_token.scope:
                 raise AuthenticationFailed("Token invalid/expired")
             CTX_AUTH_VIA.set("jwt")
+            cache.set(cache_key, (jwt_token.user_id, "jwt"), _TOKEN_CACHE_TTL)
             return jwt_token.user, jwt_token
         # then try to auth via secret key (for embedded outpost/etc)
         user_outpost = self.token_secret_key(auth_credentials)

@@ -37,6 +37,8 @@ IGNORED_MODELS = tuple(
 _CTX_OVERWRITE_USER = ContextVar[User | None]("authentik_events_log_overwrite_user", default=None)
 _CTX_IGNORE = ContextVar[bool]("authentik_events_log_ignore", default=False)
 _CTX_REQUEST = ContextVar[HttpRequest | None]("authentik_events_log_request", default=None)
+# Buffer for audit events — collected during request, flushed at end via bulk_create
+_CTX_AUDIT_BUFFER = ContextVar[list | None]("authentik_events_audit_buffer", default=None)
 
 
 def should_log_model(model: Model) -> bool:
@@ -94,7 +96,11 @@ class EventNewThread(Thread):
 
 class AuditMiddleware:
     """Register handlers for duration of request-response that log creation/update/deletion
-    of models"""
+    of models.
+
+    Audit events are buffered during the request and flushed with a single
+    bulk_create at the end, reducing per-model-save DB overhead from N INSERTs
+    to 1 INSERT."""
 
     get_response: Callable[[HttpRequest], HttpResponse]
     anonymous_user: User = None
@@ -150,19 +156,65 @@ class AuditMiddleware:
         pre_delete.disconnect(dispatch_uid=request.request_id)
         m2m_changed.disconnect(dispatch_uid=request.request_id)
 
+    @staticmethod
+    def _flush_audit_buffer():
+        """Flush buffered audit events with bulk_create, then dispatch notifications."""
+        buffer = _CTX_AUDIT_BUFFER.get(None)
+        if not buffer:
+            return
+        _CTX_AUDIT_BUFFER.set(None)
+        if not buffer:
+            return
+        try:
+            created = Event.objects.bulk_create(buffer)
+        except Exception:
+            # Fallback: save individually if bulk_create fails
+            created = []
+            for event in buffer:
+                try:
+                    event.save()
+                    created.append(event)
+                except Exception:
+                    pass
+        # Dispatch notifications for each created event.
+        # bulk_create doesn't trigger post_save signals, so we do it manually.
+        from authentik.events.tasks import event_trigger_dispatch
+
+        for event in created:
+            event_trigger_dispatch.send(event.event_uuid)
+
     def __call__(self, request: HttpRequest) -> HttpResponse:
         _CTX_REQUEST.set(request)
+        _CTX_AUDIT_BUFFER.set([])
         self.connect(request)
 
         response = self.get_response(request)
 
         self.disconnect(request)
+        self._flush_audit_buffer()
         _CTX_REQUEST.set(None)
         return response
+
+    def _buffer_event(self, action: str, request: HttpRequest, user: User | None = None, **kwargs):
+        """Create an event, enrich with HTTP data, and add to the audit buffer.
+        If no buffer is active, falls back to immediate save."""
+        event = Event.new(action, **kwargs)
+        if user:
+            event.set_user(user)
+        buffer = _CTX_AUDIT_BUFFER.get(None)
+        if buffer is not None:
+            # Enrich without saving — will be bulk_created at end of request
+            event.from_http(request, user=user, save=False)
+            buffer.append(event)
+        else:
+            # No buffer active (e.g., during exception handling), save immediately
+            event.from_http(request, user=user)
 
     def process_exception(self, request: HttpRequest, exception: Exception):
         """Disconnect handlers in case of exception"""
         self.disconnect(request)
+        # Flush any buffered events before handling the exception
+        self._flush_audit_buffer()
 
         if settings.DEBUG:
             return
@@ -204,9 +256,9 @@ class AuditMiddleware:
         user = self.get_user(request)
 
         action = EventAction.MODEL_CREATED if created else EventAction.MODEL_UPDATED
-        thread = EventNewThread(action, request, user=user, model=model_to_dict(instance))
-        thread.kwargs.update(thread_kwargs or {})
-        thread.run()
+        kwargs = {"model": model_to_dict(instance)}
+        kwargs.update(thread_kwargs or {})
+        self._buffer_event(action, request, user=user, **kwargs)
 
     def pre_delete_handler(self, request: HttpRequest, sender, instance: Model, **_):
         """Signal handler for all object's pre_delete"""
@@ -219,12 +271,12 @@ class AuditMiddleware:
             return
         user = self.get_user(request)
 
-        EventNewThread(
+        self._buffer_event(
             EventAction.MODEL_DELETED,
             request,
             user=user,
             model=model_to_dict(instance),
-        ).run()
+        )
 
     def m2m_changed_handler(
         self,
@@ -247,10 +299,10 @@ class AuditMiddleware:
             return
         user = self.get_user(request)
 
-        EventNewThread(
+        self._buffer_event(
             EventAction.MODEL_UPDATED,
             request,
             user=user,
             model=model_to_dict(instance),
-            **thread_kwargs,
-        ).run()
+            **(thread_kwargs or {}),
+        )

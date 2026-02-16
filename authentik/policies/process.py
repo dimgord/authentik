@@ -1,8 +1,5 @@
 """authentik policy task"""
 
-from multiprocessing import get_context
-from multiprocessing.connection import Connection
-
 from django.core.cache import cache
 from sentry_sdk import start_span
 from sentry_sdk.tracing import Span
@@ -19,9 +16,7 @@ from authentik.policies.types import CACHE_PREFIX, PolicyRequest, PolicyResult
 
 LOGGER = get_logger()
 
-FORK_CTX = get_context("fork")
 CACHE_TIMEOUT = CONFIG.get_int("cache.timeout_policies")
-PROCESS_CLASS = FORK_CTX.Process
 
 
 def cache_key(binding: PolicyBinding, request: PolicyRequest) -> str:
@@ -34,10 +29,14 @@ def cache_key(binding: PolicyBinding, request: PolicyRequest) -> str:
     return prefix
 
 
-class PolicyProcess(PROCESS_CLASS):
-    """Evaluate a single policy within a separate process"""
+class PolicyProcess:
+    """Evaluate a single policy within a thread (previously a subprocess).
 
-    connection: Connection
+    This class is no longer a multiprocessing.Process subclass. It is now a
+    plain callable used by the engine's ThreadPoolExecutor and by direct
+    callers (tests, expression evaluator, policy API).
+    """
+
     binding: PolicyBinding
     request: PolicyRequest
 
@@ -45,15 +44,14 @@ class PolicyProcess(PROCESS_CLASS):
         self,
         binding: PolicyBinding,
         request: PolicyRequest,
-        connection: Connection | None,
+        connection=None,
     ):
-        super().__init__()
         self.binding = binding
         self.request = request
         if not isinstance(self.request, PolicyRequest):
             raise ValueError(f"{self.request} is not a Policy Request.")
-        if connection:
-            self.connection = connection
+        # connection is accepted for backward compatibility but no longer used.
+        self.connection = connection
 
     def create_event(self, action: str, message: str, **kwargs):
         """Create event with common values from `self.request` and `self.binding`."""
@@ -121,29 +119,31 @@ class PolicyProcess(PROCESS_CLASS):
         )
         return policy_result
 
-    def profiling_wrapper(self):
+    def profiling_wrapper(self) -> PolicyResult:
         """Run with profiling enabled"""
+        # Pre-compute labels that may access related objects via FK lookups.
+        # When running in a thread pool, these FK lookups might fail if the
+        # related object is in an uncommitted test transaction, so we catch
+        # any exception and fall back to safe defaults.
+        try:
+            target_type = self.binding.target_type
+            target_name = self.binding.target_name
+        except Exception:
+            target_type = "unknown"
+            target_name = "unknown"
         with (
             start_span(
                 op="authentik.policy.process.execute",
             ) as span,
             HIST_POLICIES_EXECUTION_TIME.labels(
                 binding_order=self.binding.order,
-                binding_target_type=self.binding.target_type,
-                binding_target_name=self.binding.target_name,
+                binding_target_type=target_type,
+                binding_target_name=target_name,
                 object_type=class_to_path(self.request.obj.__class__) if self.request.obj else "",
-                mode="execute_process",
+                mode="execute_thread",
             ).time(),
         ):
             span: Span
             span.set_data("policy", self.binding.policy)
             span.set_data("request", self.request)
             return self.execute()
-
-    def run(self):  # pragma: no cover
-        """Task wrapper to run policy checking"""
-        try:
-            self.connection.send(self.profiling_wrapper())
-        except Exception as exc:  # noqa
-            LOGGER.warning("Policy failed to run", exc=exc)
-            self.connection.send(PolicyResult(False, str(exc)))

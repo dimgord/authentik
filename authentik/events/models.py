@@ -187,10 +187,13 @@ class Event(SerializerModel, ExpiringModel):
         self.user = get_user(user)
         return self
 
-    def from_http(self, request: HttpRequest, user: User | None = None) -> Event:
+    def from_http(
+        self, request: HttpRequest, user: User | None = None, save: bool = True
+    ) -> Event:
         """Add data from a Django-HttpRequest, allowing the creation of
         Events independently from requests.
-        `user` arguments optionally overrides user from requests."""
+        `user` arguments optionally overrides user from requests.
+        When `save` is False, the event is enriched but not persisted (for batching)."""
         if request:
             from authentik.flows.views.executor import QS_QUERY
 
@@ -245,7 +248,8 @@ class Event(SerializerModel, ExpiringModel):
         # If there's no app set, we get it from the requests too
         if not self.app:
             self.app = Event._get_app_from_request(request)
-        self.save()
+        if save:
+            self.save()
         return self
 
     def save(self, *args, **kwargs):

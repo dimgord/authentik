@@ -147,7 +147,7 @@ class OAuthAuthorizationParams:
     def __post_init__(self, github_compat=False):
         self.provider: OAuth2Provider = OAuth2Provider.objects.filter(
             client_id=self.client_id
-        ).first()
+        ).select_related("authorization_flow").first()
         if not self.provider:
             LOGGER.warning("Invalid client identifier", client_id=self.client_id)
             raise ClientIdError(client_id=self.client_id)
@@ -234,11 +234,7 @@ class OAuthAuthorizationParams:
 
     def check_scope(self, github_compat=False):
         """Ensure openid scope is set in Hybrid flows, or when requesting an id_token"""
-        default_scope_names = set(
-            ScopeMapping.objects.filter(provider__in=[self.provider]).values_list(
-                "scope_name", flat=True
-            )
-        )
+        default_scope_names = ScopeMapping.get_scope_names_cached(self.provider.pk)
         if len(self.scope) == 0:
             self.scope = default_scope_names
             LOGGER.info(
@@ -378,7 +374,9 @@ class AuthorizationFlowInitView(BufferedPolicyAccessView):
 
     def resolve_provider_application(self):
         client_id = self.request.GET.get("client_id")
-        self.provider = get_object_or_404(OAuth2Provider, client_id=client_id)
+        self.provider = get_object_or_404(
+            OAuth2Provider.objects.select_related("authorization_flow"), client_id=client_id
+        )
         self.application = self.provider.application
 
     def modify_flow_context(self, flow: Flow, context: dict[str, Any]) -> dict[str, Any]:

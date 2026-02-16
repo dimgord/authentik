@@ -323,12 +323,13 @@ class FlowPlanner:
                 plan.context = default_context
             # Check Flow policies
             bindings = list(
-                FlowStageBinding.objects.filter(target__pk=self.flow.pk).order_by("order")
+                FlowStageBinding.objects.filter(target__pk=self.flow.pk)
+                .select_related("stage")
+                .order_by("order")
             )
-            stages = Stage.objects.filter(flowstagebinding__in=[binding.pk for binding in bindings])
             for binding in bindings:
                 binding: FlowStageBinding
-                stage = [stage for stage in stages if stage.pk == binding.stage_id][0]
+                stage = binding.stage
                 marker = StageMarker()
                 if binding.evaluate_on_plan:
                     self._logger.debug(

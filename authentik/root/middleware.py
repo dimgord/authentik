@@ -21,12 +21,17 @@ from jwt import PyJWTError, decode, encode
 from sentry_sdk import Scope
 from structlog.stdlib import get_logger
 
+from django.core.cache import cache as django_cache
+
 from authentik.core.models import Token, TokenIntents, User, UserTypes
 from authentik.lib.config import CONFIG
 
 LOGGER = get_logger("authentik.asgi")
 ACR_AUTHENTIK_SESSION = "goauthentik.io/core/default"
 SIGNING_HASH = sha512(settings.SECRET_KEY.encode()).hexdigest()
+
+_OUTPOST_TOKEN_CACHE_PREFIX = "goauthentik.io/middleware/outpost-token/"
+_OUTPOST_TOKEN_CACHE_TTL = 30  # seconds
 
 
 class SessionMiddleware(UpstreamSessionMiddleware):
@@ -220,17 +225,30 @@ class ClientIPMiddleware:
         ):
             return None
         delegated_ip = request.META[self.outpost_remote_ip_header]
-        token = (
-            Token.filter_not_expired(
-                key=request.META.get(self.outpost_token_header), intent=TokenIntents.INTENT_API
+        token_key = request.META.get(self.outpost_token_header)
+        cache_key = f"{_OUTPOST_TOKEN_CACHE_PREFIX}{token_key[:16]}"
+        cached_user_pk = django_cache.get(cache_key)
+        if cached_user_pk is not None:
+            user = User.objects.filter(pk=cached_user_pk, is_active=True).first()
+            if not user:
+                django_cache.delete(cache_key)
+                LOGGER.warning("Cached outpost token user invalid", delegated_ip=delegated_ip)
+                return None
+        else:
+            token = (
+                Token.filter_not_expired(
+                    key=token_key, intent=TokenIntents.INTENT_API
+                )
+                .select_related("user")
+                .first()
             )
-            .select_related("user")
-            .first()
-        )
-        if not token:
-            LOGGER.warning("Attempted remote-ip override without token", delegated_ip=delegated_ip)
-            return None
-        user: User = token.user
+            if not token:
+                LOGGER.warning(
+                    "Attempted remote-ip override without token", delegated_ip=delegated_ip
+                )
+                return None
+            user: User = token.user
+            django_cache.set(cache_key, user.pk, _OUTPOST_TOKEN_CACHE_TTL)
         if user.type != UserTypes.INTERNAL_SERVICE_ACCOUNT:
             LOGGER.warning(
                 "Remote-IP override: user doesn't have permission",

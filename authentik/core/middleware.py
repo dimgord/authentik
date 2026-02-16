@@ -15,6 +15,8 @@ from django.utils.translation import override
 from sentry_sdk.api import set_tag
 from structlog.contextvars import STRUCTLOG_KEY_PREFIX
 
+from authentik.core.models import clear_user_groups_cache
+
 SESSION_KEY_IMPERSONATE_USER = "authentik/impersonate/user"
 SESSION_KEY_IMPERSONATE_ORIGINAL_USER = "authentik/impersonate/original_user"
 RESPONSE_HEADER_ID = "X-authentik-id"
@@ -123,3 +125,24 @@ class RequestIDMiddleware:
         response.ak_context[KEY_AUTH_VIA] = CTX_AUTH_VIA.get()
         response.ak_context[KEY_USER] = request.user.username
         return response
+
+
+class UserGroupCacheMiddleware:
+    """Clear the per-request User.all_groups() cache after each request.
+
+    This middleware ensures the ContextVar-based group cache (which avoids
+    repeated expensive recursive ancestor queries) is cleaned up so it
+    doesn't leak between requests in the same thread/async context.
+    """
+
+    get_response: Callable[[HttpRequest], HttpResponse]
+
+    def __init__(self, get_response: Callable[[HttpRequest], HttpResponse]):
+        self.get_response = get_response
+
+    def __call__(self, request: HttpRequest) -> HttpResponse:
+        clear_user_groups_cache()
+        try:
+            return self.get_response(request)
+        finally:
+            clear_user_groups_cache()

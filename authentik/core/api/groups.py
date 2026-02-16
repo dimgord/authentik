@@ -277,10 +277,14 @@ class GroupViewSet(UsedByMixin, ModelViewSet):
             JSONSearchField(Group, "attributes"),
         ]
 
+    def _should_include(self, param: str, default: str = "true") -> bool:
+        """Check a query parameter without instantiating a serializer."""
+        return str(self.request.query_params.get(param, default)).lower() == "true"
+
     def get_queryset(self):
         base_qs = Group.objects.all().prefetch_related("roles")
 
-        if self.serializer_class(context={"request": self.request})._should_include_users:
+        if self._should_include("include_users"):
             # Only fetch fields needed by PartialUserSerializer to reduce DB load and instantiation
             # time
             base_qs = base_qs.prefetch_related(
@@ -294,10 +298,10 @@ class GroupViewSet(UsedByMixin, ModelViewSet):
                 Prefetch("users", queryset=User.objects.all().only("id"))
             )
 
-        if self.serializer_class(context={"request": self.request})._should_include_children:
+        if self._should_include("include_children", default="false"):
             base_qs = base_qs.prefetch_related("children")
 
-        if self.serializer_class(context={"request": self.request})._should_include_parents:
+        if self._should_include("include_parents", default="false"):
             base_qs = base_qs.prefetch_related("parents")
 
         return base_qs

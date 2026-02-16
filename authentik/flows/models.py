@@ -279,6 +279,9 @@ class FlowStageBinding(SerializerModel, PolicyBindingModel):
         verbose_name = _("Flow Stage Binding")
         verbose_name_plural = _("Flow Stage Bindings")
         unique_together = (("target", "stage", "order"),)
+        indexes = [
+            models.Index(fields=["target", "order"]),
+        ]
 
 
 class ConfigurableStage(models.Model):

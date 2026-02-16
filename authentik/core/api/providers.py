@@ -104,4 +104,6 @@ class ProviderViewSet(
     ]
 
     def get_queryset(self):  # pragma: no cover
-        return Provider.objects.select_subclasses()
+        return Provider.objects.select_subclasses().select_related(
+            "application", "backchannel_application"
+        )

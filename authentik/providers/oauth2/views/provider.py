@@ -40,9 +40,7 @@ class ProviderInfoView(View):
 
     def get_info(self, provider: OAuth2Provider) -> dict[str, Any]:
         """Get dictionary for OpenID Connect information"""
-        scopes = list(
-            ScopeMapping.objects.filter(provider=provider).values_list("scope_name", flat=True)
-        )
+        scopes = list(ScopeMapping.get_scope_names_cached(provider.pk))
         if SCOPE_OPENID not in scopes:
             scopes.append(SCOPE_OPENID)
         _, supported_alg = provider.jwt_key
